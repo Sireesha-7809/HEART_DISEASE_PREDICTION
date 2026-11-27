@@ -1,0 +1,10 @@
+streamlit
+pandas
+numpy
+scikit-learn
+xgboost
+joblib
+scipy
+opencv-python-headless
+pillow
+pytesseract

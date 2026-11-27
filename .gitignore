@@ -1,0 +1,13 @@
+venv/
+__pycache__/
+*.pyc
+
+data/camera_frames/
+data/camera_ppg_raw.csv
+data/camera_ppg_rgb_raw.csv
+data/camera_ppg_features.csv
+
+*.png
+
+.streamlit/secrets.toml
+.env
