@@ -1,1470 +1,897 @@
 import streamlit as st
-import joblib
 import pandas as pd
 import numpy as np
-import subprocess
-import sys
-import os
+import joblib
+import cv2
 import time
 import threading
 from pathlib import Path
-from collections import deque
-
 from scipy.signal import butter, filtfilt, find_peaks
 
-# Mobile/browser camera
 try:
-    import av
-    from streamlit_webrtc import webrtc_streamer
-    WEBRTC_AVAILABLE = True
-except ImportError:
-    WEBRTC_AVAILABLE = False
+    from streamlit_webrtc import webrtc_streamer, WebRtcMode
+    WEBRTC_OK = True
+except Exception:
+    WEBRTC_OK = False
 
-
-# =========================================================
-# PAGE CONFIG
-# =========================================================
+# ============================================================
+# CONFIG
+# ============================================================
 
 st.set_page_config(
-    page_title="CardioPPG",
+    page_title="Heart Disease Risk Prediction",
     page_icon="❤️",
     layout="wide",
-    initial_sidebar_state="collapsed"
+    initial_sidebar_state="collapsed",
 )
 
+BASE = Path(__file__).resolve().parent
+MODELS = BASE / "models"
 
-# =========================================================
-# PATHS
-# =========================================================
+CLINICAL_MODEL = MODELS / "clinical_ensemble.pkl"
+FINGERTIP_MODEL = MODELS / "fingertip_detector.pkl"
+PPG_MODEL = MODELS / "ppg_pattern_model.pkl"
 
-BASE_DIR = Path(__file__).resolve().parent
-
-MODEL_PATH = BASE_DIR / "models" / "clinical_ensemble.pkl"
-PPG_MODEL_PATH = BASE_DIR / "models" / "ppg_pattern_model.pkl"
-FINGERTIP_MODEL_PATH = BASE_DIR / "models" / "fingertip_detector.pkl"
-
-CAMERA_SCRIPT = BASE_DIR / "camera_ppg.py"
-PROCESS_SCRIPT = BASE_DIR / "process_camera_ppg.py"
-QUALITY_SCRIPT = BASE_DIR / "ppg_quality.py"
-
-PPG_FEATURE_FILE = BASE_DIR / "data" / "camera_ppg_features.csv"
-
-
-# =========================================================
-# CLINICAL FEATURES
-# =========================================================
-
-FEATURES = [
-    "age",
-    "sex",
-    "cp",
-    "trestbps",
-    "chol",
-    "fbs",
-    "restecg",
-    "thalach",
-    "exang",
-    "oldpeak",
-    "slope",
-    "ca",
-    "thal"
+CLINICAL_FEATURES = [
+    "age", "sex", "cp", "trestbps", "chol", "fbs", "restecg",
+    "thalach", "exang", "oldpeak", "slope", "ca", "thal"
 ]
 
+st.markdown("""
+<style>
+.main-title {
+    font-size: 42px;
+    font-weight: 800;
+    text-align: center;
+    margin-bottom: 8px;
+}
+.sub-title {
+    text-align: center;
+    color: #666;
+    font-size: 17px;
+    margin-bottom: 28px;
+}
+.card {
+    padding: 24px;
+    border-radius: 18px;
+    border: 1px solid #ddd;
+    background: rgba(255,255,255,0.04);
+    margin-bottom: 18px;
+}
+.result {
+    padding: 28px;
+    border-radius: 18px;
+    border: 2px solid #ddd;
+    text-align: center;
+}
+.big {
+    font-size: 38px;
+    font-weight: 800;
+}
+.small {
+    color: #666;
+    font-size: 14px;
+}
+</style>
+""", unsafe_allow_html=True)
 
-# =========================================================
-# LOAD MODELS
-# =========================================================
+# ============================================================
+# MODEL LOADERS
+# ============================================================
 
 @st.cache_resource
 def load_clinical_model():
-    return joblib.load(MODEL_PATH)
-
-
-@st.cache_resource
-def load_ppg_model():
-    if PPG_MODEL_PATH.exists():
-        return joblib.load(PPG_MODEL_PATH)
-    return None
-
+    if not CLINICAL_MODEL.exists():
+        return None
+    return joblib.load(CLINICAL_MODEL)
 
 @st.cache_resource
 def load_fingertip_model():
-    if FINGERTIP_MODEL_PATH.exists():
-        return joblib.load(FINGERTIP_MODEL_PATH)
-    return None
+    if not FINGERTIP_MODEL.exists():
+        return None
+    return joblib.load(FINGERTIP_MODEL)
 
+@st.cache_resource
+def load_ppg_model():
+    if not PPG_MODEL.exists():
+        return None
+    return joblib.load(PPG_MODEL)
 
 clinical_model = load_clinical_model()
-ppg_model = load_ppg_model()
 fingertip_model = load_fingertip_model()
+ppg_model = load_ppg_model()
 
-
-# =========================================================
-# CUSTOM CSS
-# =========================================================
-
-st.markdown(
-    """
-<style>
-
-.stApp {
-    background:
-        linear-gradient(180deg, #f8fafc 0%, #eef4f8 100%);
-}
-
-.block-container {
-    max-width: 1250px;
-    padding-top: 2rem;
-    padding-bottom: 3rem;
-}
-
-.hero {
-    padding: 35px;
-    border-radius: 24px;
-    background: linear-gradient(135deg, #ffffff 0%, #eef5ff 100%);
-    border: 1px solid #dbe4ef;
-    box-shadow: 0 8px 30px rgba(15, 23, 42, 0.06);
-    margin-bottom: 28px;
-}
-
-.hero h1 {
-    font-size: 44px;
-    margin: 0;
-    color: #0f172a;
-}
-
-.hero p {
-    font-size: 17px;
-    color: #64748b;
-    margin-top: 8px;
-}
-
-.card {
-    padding: 28px;
-    border-radius: 20px;
-    background: #ffffff;
-    border: 1px solid #dbe4ef;
-    box-shadow: 0 6px 24px rgba(15, 23, 42, 0.05);
-    min-height: 210px;
-}
-
-.card h2 {
-    color: #0f172a;
-}
-
-.card p {
-    color: #64748b;
-    line-height: 1.6;
-}
-
-.result {
-    padding: 35px;
-    border-radius: 24px;
-    background: #ffffff;
-    border: 2px solid #cbd5e1;
-    text-align: center;
-    box-shadow: 0 10px 35px rgba(15, 23, 42, 0.08);
-}
-
-.result-number {
-    font-size: 64px;
-    font-weight: 800;
-    color: #0f172a;
-    margin: 10px 0;
-}
-
-.risk-low,
-.risk-moderate,
-.risk-high {
-    font-size: 27px;
-    font-weight: 800;
-}
-
-.metric-card {
-    padding: 22px;
-    background: white;
-    border: 1px solid #dbe4ef;
-    border-radius: 18px;
-    text-align: center;
-}
-
-.metric-value {
-    font-size: 30px;
-    font-weight: 700;
-}
-
-.metric-label {
-    color: #64748b;
-    font-size: 14px;
-}
-
-.warning-box {
-    padding: 18px;
-    border-radius: 14px;
-    background: #fff7ed;
-    border: 1px solid #fed7aa;
-    color: #9a3412;
-}
-
-.info-box {
-    padding: 18px;
-    border-radius: 14px;
-    background: #eff6ff;
-    border: 1px solid #bfdbfe;
-    color: #1e40af;
-}
-
-.success-box {
-    padding: 18px;
-    border-radius: 14px;
-    background: #f0fdf4;
-    border: 1px solid #bbf7d0;
-    color: #166534;
-}
-
-</style>
-""",
-    unsafe_allow_html=True
-)
-
-
-# =========================================================
-# MOBILE PPG COLLECTOR
-# =========================================================
+# ============================================================
+# MOBILE COLLECTOR
+# IMPORTANT:
+# This object is NOT stored/accessed through st.session_state
+# inside the WebRTC worker thread.
+# ============================================================
 
 class MobilePPGCollector:
-
     def __init__(self):
         self.lock = threading.Lock()
         self.samples = []
         self.times = []
-        self.running = False
+        self.active = False
 
     def reset(self):
         with self.lock:
-            self.samples = []
-            self.times = []
+            self.samples.clear()
+            self.times.clear()
+            self.active = True
 
-    def add_sample(self, red_value):
-
-        now = time.monotonic()
-
+    def stop(self):
         with self.lock:
+            self.active = False
 
-            self.samples.append(float(red_value))
-            self.times.append(float(now))
+    def add_sample(self, value):
+        if not np.isfinite(value):
+            return
+        with self.lock:
+            self.samples.append(float(value))
+            self.times.append(time.monotonic())
 
-            # Keep at most ~45 seconds
-            if len(self.samples) > 1800:
-                self.samples = self.samples[-1800:]
-                self.times = self.times[-1800:]
+            # Keep at most ~80 seconds at 30 fps
+            if len(self.samples) > 2400:
+                self.samples = self.samples[-2400:]
+                self.times = self.times[-2400:]
 
     def get_data(self):
-
         with self.lock:
-
             return (
-                np.array(self.times, dtype=float),
-                np.array(self.samples, dtype=float)
+                np.asarray(self.times, dtype=float).copy(),
+                np.asarray(self.samples, dtype=float).copy()
             )
 
+    def count(self):
+        with self.lock:
+            return len(self.samples)
 
-def mobile_video_callback(frame):
+    def duration(self):
+        with self.lock:
+            if len(self.times) < 2:
+                return 0.0
+            return float(self.times[-1] - self.times[0])
 
-    img = frame.to_ndarray(format="bgr24")
+# ============================================================
+# WEBRTC CALLBACK
+# ============================================================
 
-    h, w = img.shape[:2]
+def make_mobile_video_callback(collector):
+    def mobile_video_callback(frame):
+        """
+        Runs in the WebRTC worker thread.
 
-    # Central region.
-    # When the fingertip covers the camera,
-    # this region should contain the finger illumination.
-    y1 = int(h * 0.25)
-    y2 = int(h * 0.75)
+        The callback only uses the collector captured in its closure.
+        It does not call any Streamlit API.
+        """
+        try:
+            img = frame.to_ndarray(format="bgr24")
 
-    x1 = int(w * 0.25)
-    x2 = int(w * 0.75)
+            if img is None or img.size == 0:
+                return frame
 
-    roi = img[y1:y2, x1:x2]
+            h, w = img.shape[:2]
 
-    if roi.size > 0:
+            # Central 60% region.
+            y1 = int(h * 0.20)
+            y2 = int(h * 0.80)
+            x1 = int(w * 0.20)
+            x2 = int(w * 0.80)
 
-        # OpenCV frame is BGR.
-        # Red channel = index 2.
-        red_mean = np.mean(roi[:, :, 2])
+            roi = img[y1:y2, x1:x2]
 
-        if st.session_state.get("mobile_collector") is not None:
-            st.session_state["mobile_collector"].add_sample(red_mean)
+            if roi.size == 0:
+                return frame
 
-    return frame
+            red = roi[:, :, 2].astype(np.float32)
+            red_value = float(np.median(red))
+
+            if np.isfinite(red_value):
+                collector.add_sample(red_value)
+
+            return frame
+
+        except Exception:
+            return frame
+
+    return mobile_video_callback
+
+# ============================================================
+# SIGNAL PROCESSING
+# ============================================================
+
+def bandpass_filter(signal, fs, low=0.7, high=3.0):
+    if len(signal) < 20:
+        raise ValueError("Not enough signal samples.")
+
+    nyq = fs / 2.0
+    high = min(high, nyq * 0.90)
+
+    if high <= low:
+        raise ValueError("Invalid sampling frequency.")
+
+    b, a = butter(3, [low / nyq, high / nyq], btype="band")
+
+    padlen = min(3 * max(len(a), len(b)), len(signal) - 1)
+
+    if padlen < 3:
+        return signal
+
+    return filtfilt(b, a, signal, padlen=padlen)
 
 
-# =========================================================
-# MOBILE PPG ANALYSIS
-# =========================================================
-
-def analyze_mobile_ppg():
-
-    collector = st.session_state.get("mobile_collector")
-
-    if collector is None:
-        return None, "No PPG collector is available."
-
-    timestamps, signal = collector.get_data()
-
-    if len(signal) < 100:
+def calculate_ppg_features(timestamps, samples):
+    if len(samples) < 100:
         return None, "Not enough camera samples were collected."
 
-    duration = timestamps[-1] - timestamps[0]
+    order = np.argsort(timestamps)
+    t = timestamps[order]
+    x = samples[order]
 
-    if duration < 15:
-        return None, (
-            f"Only {duration:.1f} seconds were captured. "
-            "Please capture at least 15–20 seconds."
-        )
+    # Remove duplicate timestamps
+    keep = np.r_[True, np.diff(t) > 0]
+    t = t[keep]
+    x = x[keep]
 
-    # Estimate sampling rate
-    dt = np.diff(timestamps)
+    if len(x) < 100:
+        return None, "Not enough unique camera samples were collected."
 
-    dt = dt[
-        np.isfinite(dt) &
-        (dt > 0.005) &
-        (dt < 0.2)
-    ]
+    duration = float(t[-1] - t[0])
 
-    if len(dt) == 0:
-        return None, "Could not determine camera sampling rate."
+    if duration < 8:
+        return None, f"Camera recording is too short ({duration:.1f}s). Record for at least 15 seconds."
 
-    fs = 1.0 / np.median(dt)
+    fs = (len(x) - 1) / duration
 
-    # Remove first 2 seconds
-    start_index = np.searchsorted(
-        timestamps,
-        timestamps[0] + 2.0
-    )
+    if fs < 8:
+        return None, f"Camera frame rate is too low ({fs:.1f} FPS). Keep the camera preview running."
 
-    signal = signal[start_index:]
-    timestamps = timestamps[start_index:]
+    # Remove slow baseline
+    x = x.astype(float)
+    x = x - np.median(x)
 
-    if len(signal) < 100:
-        return None, "Not enough usable PPG samples."
+    # Use the last 25 seconds if longer
+    if duration > 30:
+        start = t[-1] - 30
+        idx = t >= start
+        t = t[idx]
+        x = x[idx]
+        duration = float(t[-1] - t[0])
+        fs = (len(x) - 1) / duration
 
-    # Normalize
-    signal = signal - np.mean(signal)
+    try:
+        filtered = bandpass_filter(x, fs)
+    except Exception as e:
+        return None, f"PPG filtering failed: {e}"
 
-    # Bandpass 0.7–3.0 Hz
-    nyquist = fs / 2.0
+    # Dynamic peak distance: 0.45 sec corresponds to max ~133 BPM.
+    distance = max(2, int(fs * 0.45))
 
-    low = 0.7 / nyquist
-    high = 3.0 / nyquist
+    prominence = max(np.std(filtered) * 0.25, 1e-8)
 
-    if high >= 1:
-        high = 0.95
-
-    b, a = butter(
-        3,
-        [low, high],
-        btype="band"
-    )
-
-    filtered = filtfilt(
-        b,
-        a,
-        signal
-    )
-
-    # Peak detection
-    min_distance = max(
-        1,
-        int(fs * 0.45)
-    )
-
-    prominence = max(
-        np.std(filtered) * 0.20,
-        1e-8
-    )
-
-    peaks, _ = find_peaks(
+    peaks, properties = find_peaks(
         filtered,
-        distance=min_distance,
+        distance=distance,
         prominence=prominence
     )
 
-    if len(peaks) < 5:
-        return None, (
-            "Pulse detection failed. "
-            "Cover the camera/flash completely with one fingertip "
-            "and keep it steady."
-        )
+    if len(peaks) < 4:
+        return None, "Could not detect enough pulse peaks. Cover the camera lens fully with your fingertip and keep still."
 
-    peak_times = timestamps[peaks]
+    peak_times = t[peaks]
+    intervals = np.diff(peak_times)
 
-    rr = np.diff(peak_times)
-
-    rr = rr[
-        (rr >= 0.35) &
-        (rr <= 1.5)
+    intervals = intervals[
+        (intervals >= 0.45) &
+        (intervals <= 1.50)
     ]
 
-    if len(rr) < 4:
-        return None, "Not enough reliable pulse intervals were detected."
+    if len(intervals) < 3:
+        return None, "Pulse signal quality is too low. Keep your fingertip still and cover the camera lens."
 
-    heart_rate = 60.0 / np.median(rr)
+    heart_rate = 60.0 / np.median(intervals)
 
-    # HRV
-    sdnn = np.std(rr, ddof=1) if len(rr) > 1 else 0.0
+    sdnn = float(np.std(intervals, ddof=1)) if len(intervals) > 1 else 0.0
 
-    diff_rr = np.diff(rr)
-
+    successive_diff = np.diff(intervals)
     rmssd = (
-        np.sqrt(np.mean(diff_rr ** 2))
-        if len(diff_rr) > 0
+        float(np.sqrt(np.mean(successive_diff ** 2)))
+        if len(successive_diff)
         else 0.0
     )
 
-    result = {
-        "heart_rate": float(heart_rate),
-        "sdnn": float(sdnn),
-        "rmssd": float(rmssd),
-        "std_ppg": float(np.std(filtered)),
-        "min_ppg": float(np.min(filtered)),
-        "max_ppg": float(np.max(filtered)),
+    pulse_std = float(np.std(filtered))
+    pulse_min = float(np.min(filtered))
+    pulse_max = float(np.max(filtered))
+
+    features = {
+        "heart_rate": heart_rate,
+        "sdnn": sdnn,
+        "rmssd": rmssd,
+        "std_ppg": pulse_std,
+        "min_ppg": pulse_min,
+        "max_ppg": pulse_max,
         "num_peaks": int(len(peaks)),
-        "duration": float(duration),
         "sampling_rate": float(fs),
-        "signal": filtered,
+        "duration": float(duration),
     }
 
-    return result, None
+    return features, None
 
 
-# =========================================================
+def predict_ppg_pattern(features):
+    if ppg_model is None:
+        return "UNAVAILABLE"
+
+    names = [
+        "heart_rate",
+        "sdnn",
+        "rmssd",
+        "std_ppg",
+        "min_ppg",
+        "max_ppg",
+        "num_peaks",
+    ]
+
+    row = pd.DataFrame([[features[n] for n in names]], columns=names)
+
+    try:
+        pred = int(ppg_model.predict(row)[0])
+        return "NORMAL" if pred == 1 else "UNUSUAL"
+    except Exception:
+        return "UNAVAILABLE"
+
+# ============================================================
+# CLINICAL PREDICTION
+# ============================================================
+
+def predict_clinical(values):
+    if clinical_model is None:
+        raise FileNotFoundError(
+            "models/clinical_ensemble.pkl was not found."
+        )
+
+    row = pd.DataFrame([[values[c] for c in CLINICAL_FEATURES]],
+                       columns=CLINICAL_FEATURES)
+
+    pred = int(clinical_model.predict(row)[0])
+
+    if hasattr(clinical_model, "predict_proba"):
+        probability = float(clinical_model.predict_proba(row)[0, 1])
+    else:
+        probability = float(pred)
+
+    if probability < 0.30:
+        level = "LOW"
+    elif probability < 0.60:
+        level = "MODERATE"
+    else:
+        level = "HIGH"
+
+    return pred, probability, level
+
+# ============================================================
 # HEADER
-# =========================================================
+# ============================================================
 
 st.markdown(
-    """
-<div class="hero">
-
-<h1>❤️ CardioPPG</h1>
-
-<p>
-AI-assisted cardiovascular screening using camera-based PPG
-and clinical heart-disease risk prediction.
-</p>
-
-</div>
-""",
+    '<div class="main-title">❤️ Heart Disease Risk Prediction</div>',
     unsafe_allow_html=True
 )
 
+st.markdown(
+    '<div class="sub-title">AI-assisted screening using fingertip PPG or clinical medical information</div>',
+    unsafe_allow_html=True
+)
 
-# =========================================================
-# SESSION STATE
-# =========================================================
+# ============================================================
+# MAIN MENU
+# ============================================================
 
-if "screening_method" not in st.session_state:
-    st.session_state.screening_method = None
+if "page" not in st.session_state:
+    st.session_state.page = "home"
 
-if "camera_mode" not in st.session_state:
-    st.session_state.camera_mode = None
+if st.session_state.page == "home":
 
-if "mobile_collector" not in st.session_state:
-    st.session_state.mobile_collector = MobilePPGCollector()
-
-if "mobile_analyzed" not in st.session_state:
-    st.session_state.mobile_analyzed = False
-
-
-# =========================================================
-# HOME OPTIONS
-# =========================================================
-
-if st.session_state.screening_method is None:
-
-    st.markdown("## Choose your screening method")
+    st.markdown("### Choose how you want to check your risk")
 
     col1, col2 = st.columns(2)
 
     with col1:
+        st.markdown("""
+        <div class="card">
+        <h2>🩸 Fingertip Scan</h2>
+        <p>Use your camera to capture a pulse/PPG signal.</p>
+        <p class="small">Works with desktop webcam and mobile browser camera.</p>
+        </div>
+        """, unsafe_allow_html=True)
 
-        st.markdown(
-            """
-<div class="card">
-
-<h2>🩸 Fingertip Scan</h2>
-
-<p>
-Capture a PPG signal using a webcam or phone camera.
-The application calculates pulse and HRV features
-and performs PPG screening.
-</p>
-
-</div>
-""",
-            unsafe_allow_html=True
-        )
-
-        if st.button(
-            "🩸 Start Fingertip Scan",
-            use_container_width=True,
-            type="primary"
-        ):
-
-            st.session_state.screening_method = "fingertip"
-            st.session_state.mobile_analyzed = False
-            st.session_state.mobile_collector.reset()
+        if st.button("🩸 Start Fingertip Scan", use_container_width=True):
+            st.session_state.page = "fingertip"
             st.rerun()
 
     with col2:
+        st.markdown("""
+        <div class="card">
+        <h2>📄 Medical Report</h2>
+        <p>Upload a medical report and enter the required clinical values.</p>
+        <p class="small">The clinical ensemble produces the risk estimate.</p>
+        </div>
+        """, unsafe_allow_html=True)
 
-        st.markdown(
-            """
-<div class="card">
-
-<h2>📄 Medical Report</h2>
-
-<p>
-Upload a clinical report and enter or verify the required
-clinical measurements. The trained ensemble model then
-calculates the estimated heart-disease risk probability.
-</p>
-
-</div>
-""",
-            unsafe_allow_html=True
-        )
-
-        if st.button(
-            "📄 Upload Medical Report",
-            use_container_width=True
-        ):
-
-            st.session_state.screening_method = "report"
+        if st.button("📄 Use Medical Report", use_container_width=True):
+            st.session_state.page = "report"
             st.rerun()
 
-
-# =========================================================
-# REPORT SCREEN
-# =========================================================
-
-if st.session_state.screening_method == "report":
-
-    st.markdown("---")
-
-    st.markdown("## 📄 Heart Disease Risk Prediction")
-
-    st.markdown(
-        """
-<div class="info-box">
-
-Upload the clinical report first. Then enter the values
-that are actually available in the report.
-
-The trained clinical ensemble will calculate
-the estimated heart-disease risk probability.
-
-</div>
-""",
-        unsafe_allow_html=True
+    st.info(
+        "For the fingertip option, place one fingertip directly over the rear camera "
+        "and keep it still during recording."
     )
 
-    uploaded_file = st.file_uploader(
-        "Upload medical report image",
-        type=["png", "jpg", "jpeg"],
-        key="medical_report"
+# ============================================================
+# FINGERTIP PAGE
+# ============================================================
+
+elif st.session_state.page == "fingertip":
+
+    if st.button("← Back"):
+        MOBILE_COLLECTOR.stop()
+        st.session_state.page = "home"
+        st.rerun()
+
+    st.title("🩸 Fingertip PPG Scan")
+
+    st.markdown("""
+    **For mobile:** allow camera permission, then place your fingertip completely
+    over the rear camera lens. Keep gentle, steady pressure and do not move.
+
+    **For desktop:** allow webcam permission and place your fingertip in front of
+    the webcam.
+    """)
+
+    mode = st.radio(
+        "Choose camera",
+        ["📱 Mobile browser camera", "🖥️ Desktop webcam"],
+        horizontal=True
     )
 
-    if uploaded_file:
+    # --------------------------------------------------------
+    # MOBILE
+    # --------------------------------------------------------
 
-        col_image, col_details = st.columns([1, 1])
+    if mode == "📱 Mobile browser camera":
 
-        with col_image:
+        if not WEBRTC_OK:
+            st.error(
+                "streamlit-webrtc is not installed. Add streamlit-webrtc and av to requirements.txt."
+            )
+        else:
 
-            st.image(
-                uploaded_file,
-                caption="Uploaded medical report",
+            st.markdown("### Step 1 — Start the camera")
+
+            st.warning(
+                "After starting the camera, keep your fingertip over the camera "
+                "for about 20–30 seconds."
+            )
+
+            if "mobile_collector" not in st.session_state:
+                st.session_state.mobile_collector = MobilePPGCollector()
+
+            mobile_collector = st.session_state.mobile_collector
+
+            if st.button("🔄 Clear previous mobile samples"):
+                mobile_collector.reset()
+                st.rerun()
+
+            # Capture the per-session collector in the callback closure.
+            mobile_video_callback = make_mobile_video_callback(mobile_collector)
+
+            webrtc_ctx = webrtc_streamer(
+                key="cardioppg_mobile_camera_v3",
+                mode=WebRtcMode.SENDRECV,
+                video_frame_callback=mobile_video_callback,
+                rtc_configuration={
+                    "iceServers": [
+                        {"urls": ["stun:stun.l.google.com:19302"]}
+                    ]
+                },
+                media_stream_constraints={
+                    "video": {
+                        "facingMode": {"ideal": "environment"},
+                        "width": {"ideal": 640},
+                        "height": {"ideal": 480},
+                    },
+                    "audio": False,
+                },
+                async_processing=True,
+            )
+
+            count = mobile_collector.count()
+            duration = mobile_collector.duration()
+
+            if webrtc_ctx.state.playing and count == 0:
+                st.info(
+                    "Camera connection is active, but no frames have reached the server yet. "
+                    "Keep the preview running for a few seconds."
+                )
+
+            st.markdown("### Camera status")
+
+            c1, c2, c3 = st.columns(3)
+
+            with c1:
+                st.metric("Samples received", count)
+
+            with c2:
+                st.metric("Recorded time", f"{duration:.1f} s")
+
+            with c3:
+                if count > 0:
+                    fps = count / max(duration, 0.001)
+                    st.metric("Approx FPS", f"{fps:.1f}")
+                else:
+                    st.metric("Approx FPS", "0")
+
+            if count == 0:
+                st.error(
+                    "No frames have reached the PPG collector yet. "
+                    "Make sure camera permission is allowed and the camera preview "
+                    "is running."
+                )
+            elif count < 100:
+                st.info("Camera connected. Continue recording...")
+            else:
+                st.success("Camera samples are being received.")
+
+            st.markdown("### Step 2 — Analyze")
+
+            if st.button(
+                "🔬 Analyze Mobile PPG",
+                type="primary",
+                use_container_width=True,
+            ):
+
+                timestamps, samples = mobile_collector.get_data()
+
+                features, error = calculate_ppg_features(
+                    timestamps,
+                    samples
+                )
+
+                if error:
+                    st.error(error)
+                else:
+                    pattern = predict_ppg_pattern(features)
+
+                    st.success("PPG analysis completed.")
+
+                    a, b, c = st.columns(3)
+
+                    with a:
+                        st.metric(
+                            "Heart rate",
+                            f"{features['heart_rate']:.1f} BPM"
+                        )
+
+                    with b:
+                        st.metric(
+                            "SDNN",
+                            f"{features['sdnn']:.3f} s"
+                        )
+
+                    with c:
+                        st.metric(
+                            "RMSSD",
+                            f"{features['rmssd']:.3f} s"
+                        )
+
+                    st.markdown("### PPG result")
+
+                    if pattern == "NORMAL":
+                        st.success("PPG Pattern: NORMAL")
+                    elif pattern == "UNUSUAL":
+                        st.warning("PPG Pattern: UNUSUAL")
+                    else:
+                        st.info("PPG Pattern: UNAVAILABLE")
+
+                    st.info(
+                        "This PPG pattern result is not the same as a clinical "
+                        "heart-disease diagnosis."
+                    )
+
+    # --------------------------------------------------------
+    # DESKTOP
+    # --------------------------------------------------------
+
+    else:
+
+        st.markdown("### Desktop webcam")
+
+        st.info(
+            "Click Start. Put your fingertip over the webcam and keep it still "
+            "for approximately 20–30 seconds."
+        )
+
+        if "desktop_running" not in st.session_state:
+            st.session_state.desktop_running = False
+
+        if not st.session_state.desktop_running:
+
+            if st.button(
+                "▶ Start Desktop Camera",
+                type="primary",
                 use_container_width=True
-            )
+            ):
+                st.session_state.desktop_running = True
+                st.rerun()
 
-        with col_details:
+        else:
 
-            st.success(
-                "Medical report uploaded successfully."
-            )
+            if st.button(
+                "⏹ Stop Desktop Camera",
+                use_container_width=True
+            ):
+                st.session_state.desktop_running = False
+                st.rerun()
 
-            st.markdown(
-                """
-**Important:** The model does not invent missing
-clinical values. Enter the values from the report.
-"""
-            )
+            camera_placeholder = st.empty()
+            status_placeholder = st.empty()
 
-    st.markdown("---")
+            cap = cv2.VideoCapture(0)
 
-    st.markdown("### Clinical parameters")
+            if not cap.isOpened():
+                st.error(
+                    "Could not open the desktop webcam. "
+                    "Close other applications using the camera and try again."
+                )
+            else:
 
-    input_values = {}
+                samples = []
+                timestamps = []
+
+                start = time.monotonic()
+
+                while st.session_state.desktop_running:
+
+                    ok, frame = cap.read()
+
+                    if not ok:
+                        break
+
+                    h, w = frame.shape[:2]
+
+                    y1 = int(h * 0.20)
+                    y2 = int(h * 0.80)
+                    x1 = int(w * 0.20)
+                    x2 = int(w * 0.80)
+
+                    roi = frame[y1:y2, x1:x2]
+
+                    if roi.size > 0:
+                        red = roi[:, :, 2].astype(float)
+                        value = float(np.median(red))
+
+                        samples.append(value)
+                        timestamps.append(time.monotonic())
+
+                    display = frame.copy()
+
+                    cv2.rectangle(
+                        display,
+                        (x1, y1),
+                        (x2, y2),
+                        (0, 255, 0),
+                        2
+                    )
+
+                    elapsed = time.monotonic() - start
+
+                    cv2.putText(
+                        display,
+                        f"Recording: {elapsed:.1f}s",
+                        (20, 40),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        1,
+                        (0, 255, 0),
+                        2
+                    )
+
+                    camera_placeholder.image(
+                        cv2.cvtColor(display, cv2.COLOR_BGR2RGB),
+                        channels="RGB",
+                        use_container_width=True
+                    )
+
+                    status_placeholder.write(
+                        f"Samples collected: {len(samples)} | "
+                        f"Time: {elapsed:.1f}s"
+                    )
+
+                    if elapsed >= 25:
+                        break
+
+                    time.sleep(0.02)
+
+                cap.release()
+
+                if len(samples) < 100:
+                    st.error(
+                        f"Only {len(samples)} camera samples were collected. "
+                        "Try again and keep your fingertip over the webcam."
+                    )
+                else:
+
+                    features, error = calculate_ppg_features(
+                        np.asarray(timestamps),
+                        np.asarray(samples)
+                    )
+
+                    if error:
+                        st.error(error)
+                    else:
+
+                        pattern = predict_ppg_pattern(features)
+
+                        st.success("Desktop PPG analysis completed.")
+
+                        a, b, c = st.columns(3)
+
+                        with a:
+                            st.metric(
+                                "Heart rate",
+                                f"{features['heart_rate']:.1f} BPM"
+                            )
+
+                        with b:
+                            st.metric(
+                                "SDNN",
+                                f"{features['sdnn']:.3f} s"
+                            )
+
+                        with c:
+                            st.metric(
+                                "RMSSD",
+                                f"{features['rmssd']:.3f} s"
+                            )
+
+                        if pattern == "NORMAL":
+                            st.success("PPG Pattern: NORMAL")
+                        elif pattern == "UNUSUAL":
+                            st.warning("PPG Pattern: UNUSUAL")
+                        else:
+                            st.info("PPG Pattern: UNAVAILABLE")
+
+                        st.info(
+                            "The PPG pattern model identifies signal-pattern "
+                            "anomalies. It is not a medically validated "
+                            "heart-disease probability model."
+                        )
+
+                st.session_state.desktop_running = False
+
+# ============================================================
+# MEDICAL REPORT PAGE
+# ============================================================
+
+elif st.session_state.page == "report":
+
+    if st.button("← Back"):
+        st.session_state.page = "home"
+        st.rerun()
+
+    st.title("📄 Medical Report")
+
+    st.write(
+        "Upload the report image for reference, then enter the 13 values "
+        "used by the clinical ensemble."
+    )
+
+    uploaded = st.file_uploader(
+        "Upload medical report",
+        type=["png", "jpg", "jpeg", "webp"]
+    )
+
+    if uploaded is not None:
+        st.image(
+            uploaded,
+            caption="Uploaded medical report",
+            use_container_width=True
+        )
+
+    st.markdown("### Clinical values")
 
     c1, c2, c3 = st.columns(3)
 
     with c1:
-
-        input_values["age"] = st.number_input(
-            "Age",
-            min_value=1,
-            max_value=120,
-            value=50,
-            step=1
-        )
-
-        input_values["sex"] = st.selectbox(
-            "Sex",
-            [0, 1],
-            format_func=lambda x:
-            "Female" if x == 0 else "Male"
-        )
-
-        input_values["cp"] = st.number_input(
-            "Chest pain type (cp)",
-            min_value=0,
-            max_value=3,
-            value=0,
-            step=1
-        )
-
-        input_values["trestbps"] = st.number_input(
-            "Resting blood pressure",
-            min_value=50,
-            max_value=250,
-            value=120,
-            step=1
-        )
-
-        input_values["chol"] = st.number_input(
-            "Cholesterol",
-            min_value=50,
-            max_value=600,
-            value=200,
-            step=1
-        )
+        age = st.number_input("Age", min_value=1, max_value=120, value=50)
+        sex = st.selectbox("Sex", [0, 1], format_func=lambda x: "Female (0)" if x == 0 else "Male (1)")
+        cp = st.selectbox("Chest pain type (cp)", [0, 1, 2, 3])
+        trestbps = st.number_input("Resting blood pressure", min_value=50, max_value=250, value=120)
+        chol = st.number_input("Cholesterol", min_value=50, max_value=700, value=200)
 
     with c2:
-
-        input_values["fbs"] = st.selectbox(
-            "Fasting blood sugar > 120",
-            [0, 1],
-            format_func=lambda x:
-            "No" if x == 0 else "Yes"
-        )
-
-        input_values["restecg"] = st.number_input(
-            "Resting ECG",
-            min_value=0,
-            max_value=2,
-            value=0,
-            step=1
-        )
-
-        input_values["thalach"] = st.number_input(
-            "Maximum heart rate",
-            min_value=50,
-            max_value=250,
-            value=150,
-            step=1
-        )
-
-        input_values["exang"] = st.selectbox(
-            "Exercise-induced angina",
-            [0, 1],
-            format_func=lambda x:
-            "No" if x == 0 else "Yes"
-        )
+        fbs = st.selectbox("Fasting blood sugar", [0, 1])
+        restecg = st.selectbox("Resting ECG", [0, 1, 2])
+        thalach = st.number_input("Maximum heart rate", min_value=50, max_value=250, value=150)
+        exang = st.selectbox("Exercise-induced angina", [0, 1])
+        oldpeak = st.number_input("ST depression (oldpeak)", min_value=0.0, max_value=10.0, value=1.0, step=0.1)
 
     with c3:
-
-        input_values["oldpeak"] = st.number_input(
-            "ST depression (oldpeak)",
-            min_value=0.0,
-            max_value=10.0,
-            value=1.0,
-            step=0.1
-        )
-
-        input_values["slope"] = st.number_input(
-            "Slope",
-            min_value=0,
-            max_value=2,
-            value=1,
-            step=1
-        )
-
-        input_values["ca"] = st.number_input(
-            "Major vessels (ca)",
-            min_value=0,
-            max_value=4,
-            value=0,
-            step=1
-        )
-
-        input_values["thal"] = st.number_input(
-            "Thal",
-            min_value=0,
-            max_value=3,
-            value=2,
-            step=1
-        )
-
-    st.markdown("---")
+        slope = st.selectbox("Slope", [0, 1, 2])
+        ca = st.selectbox("Major vessels (ca)", [0, 1, 2, 3])
+        thal = st.selectbox("Thal", [0, 1, 2, 3])
 
     if st.button(
-        "❤️ PREDICT HEART DISEASE RISK",
-        use_container_width=True,
-        type="primary"
+        "❤️ Predict Heart Disease Risk",
+        type="primary",
+        use_container_width=True
     ):
 
+        values = {
+            "age": age,
+            "sex": sex,
+            "cp": cp,
+            "trestbps": trestbps,
+            "chol": chol,
+            "fbs": fbs,
+            "restecg": restecg,
+            "thalach": thalach,
+            "exang": exang,
+            "oldpeak": oldpeak,
+            "slope": slope,
+            "ca": ca,
+            "thal": thal,
+        }
+
         try:
-
-            df = pd.DataFrame(
-                [input_values],
-                columns=FEATURES
-            )
-
-            prediction = int(
-                clinical_model.predict(df)[0]
-            )
-
-            probability = float(
-                clinical_model.predict_proba(df)[0][1]
-            )
-
-            percentage = probability * 100
-
-            if percentage < 30:
-                level = "LOW"
-                level_class = "risk-low"
-
-            elif percentage < 60:
-                level = "MODERATE"
-                level_class = "risk-moderate"
-
-            else:
-                level = "HIGH"
-                level_class = "risk-high"
+            pred, probability, level = predict_clinical(values)
 
             st.markdown("---")
 
             st.markdown(
-                """
-<div class="result">
-
-<div style="font-size:20px;color:#64748b;">
-ESTIMATED HEART DISEASE RISK
-</div>
-""",
+                '<div class="result">',
                 unsafe_allow_html=True
             )
 
             st.markdown(
-                f"""
-<div class="result-number">
-{percentage:.1f}%
-</div>
+                "### ESTIMATED HEART DISEASE RISK"
+            )
 
-<div class="{level_class}">
-{level} RISK
-</div>
-""",
+            st.markdown(
+                f'<div class="big">{probability * 100:.1f}%</div>',
                 unsafe_allow_html=True
             )
 
-            if prediction == 1:
+            st.markdown(
+                f"### {level} RISK"
+            )
 
-                st.error(
-                    "The ensemble model predicts a positive "
-                    "heart-disease risk classification."
+            if pred == 1:
+                st.warning(
+                    "The clinical model classified this input as higher-risk."
                 )
-
             else:
-
                 st.success(
-                    "The ensemble model predicts a negative "
-                    "heart-disease risk classification."
+                    "The clinical model classified this input as lower-risk."
                 )
 
-            st.markdown(
-                """
-This is an experimental AI screening result
-and is not a medical diagnosis.
+            st.markdown("</div>", unsafe_allow_html=True)
 
-</div>
-""",
-                unsafe_allow_html=True
+            st.info(
+                "This is an AI model estimate based on the entered clinical "
+                "values, not a medical diagnosis."
             )
-
-            st.markdown("### Prediction details")
-
-            m1, m2, m3 = st.columns(3)
-
-            with m1:
-
-                st.markdown(
-                    f"""
-<div class="metric-card">
-
-<div class="metric-value">
-{percentage:.1f}%
-</div>
-
-<div class="metric-label">
-Risk probability
-</div>
-
-</div>
-""",
-                    unsafe_allow_html=True
-                )
-
-            with m2:
-
-                st.markdown(
-                    f"""
-<div class="metric-card">
-
-<div class="metric-value">
-{level}
-</div>
-
-<div class="metric-label">
-Risk level
-</div>
-
-</div>
-""",
-                    unsafe_allow_html=True
-                )
-
-            with m3:
-
-                prediction_text = (
-                    "Positive"
-                    if prediction == 1
-                    else "Negative"
-                )
-
-                st.markdown(
-                    f"""
-<div class="metric-card">
-
-<div class="metric-value">
-{prediction_text}
-</div>
-
-<div class="metric-label">
-Model classification
-</div>
-
-</div>
-""",
-                    unsafe_allow_html=True
-                )
 
         except Exception as e:
+            st.error(f"Prediction failed: {e}")
 
-            st.error(
-                f"Prediction failed: {e}"
-            )
-
-
-# =========================================================
-# FINGERTIP SCREEN
-# =========================================================
-
-if st.session_state.screening_method == "fingertip":
-
-    st.markdown("---")
-
-    st.markdown("## 🩸 Fingertip PPG Screening")
-
-    st.markdown(
-        """
-<div class="info-box">
-
-<strong>Choose how you want to capture PPG</strong>
-
-<br><br>
-
-<b>Desktop Webcam:</b>
-uses your computer's camera through OpenCV.
-
-<br><br>
-
-<b>Mobile / Browser Camera:</b>
-uses the camera of the phone or computer browser
-through WebRTC.
-
-</div>
-""",
-        unsafe_allow_html=True
-    )
-
-    camera_mode = st.radio(
-        "Camera mode",
-        [
-            "💻 Desktop Webcam (OpenCV)",
-            "📱 Mobile / Browser Camera (WebRTC)"
-        ],
-        horizontal=False
-    )
-
-    # =====================================================
-    # DESKTOP MODE
-    # =====================================================
-
-    if camera_mode.startswith("💻"):
-
-        st.markdown("### 💻 Desktop webcam")
-
-        st.markdown(
-            """
-<div class="info-box">
-
-Place one fingertip over the webcam.
-
-Keep the finger steady during the 30-second recording.
-
-</div>
-""",
-            unsafe_allow_html=True
-        )
-
-        if st.button(
-            "📷 Start 30-Second Desktop Scan",
-            use_container_width=True,
-            type="primary"
-        ):
-
-            if not CAMERA_SCRIPT.exists():
-
-                st.error(
-                    f"Camera script not found: {CAMERA_SCRIPT}"
-                )
-
-            else:
-
-                with st.spinner(
-                    "Starting desktop camera..."
-                ):
-
-                    camera_result = subprocess.run(
-                        [
-                            sys.executable,
-                            str(CAMERA_SCRIPT)
-                        ],
-                        cwd=str(BASE_DIR),
-                        capture_output=True,
-                        text=True
-                    )
-
-                if camera_result.returncode != 0:
-
-                    st.error(
-                        "Desktop camera capture failed."
-                    )
-
-                    if camera_result.stderr:
-                        st.code(camera_result.stderr)
-
-                else:
-
-                    st.success(
-                        "Desktop PPG recording completed."
-                    )
-
-                    if PROCESS_SCRIPT.exists():
-
-                        with st.spinner(
-                            "Processing PPG signal..."
-                        ):
-
-                            process_result = subprocess.run(
-                                [
-                                    sys.executable,
-                                    str(PROCESS_SCRIPT)
-                                ],
-                                cwd=str(BASE_DIR),
-                                capture_output=True,
-                                text=True
-                            )
-
-                        if process_result.returncode != 0:
-
-                            st.error(
-                                "PPG processing failed."
-                            )
-
-                            if process_result.stderr:
-                                st.code(process_result.stderr)
-
-                        else:
-
-                            st.success(
-                                "PPG processing completed."
-                            )
-
-                    if QUALITY_SCRIPT.exists():
-
-                        with st.spinner(
-                            "Checking PPG quality..."
-                        ):
-
-                            quality_result = subprocess.run(
-                                [
-                                    sys.executable,
-                                    str(QUALITY_SCRIPT)
-                                ],
-                                cwd=str(BASE_DIR),
-                                capture_output=True,
-                                text=True
-                            )
-
-                        if quality_result.stdout:
-                            st.code(
-                                quality_result.stdout
-                            )
-
-                    if PPG_FEATURE_FILE.exists():
-
-                        try:
-
-                            ppg_df = pd.read_csv(
-                                PPG_FEATURE_FILE
-                            )
-
-                            if len(ppg_df) > 0:
-
-                                row = ppg_df.iloc[-1]
-
-                                st.markdown("---")
-                                st.markdown("### ❤️ Desktop PPG Results")
-
-                                c1, c2, c3, c4 = st.columns(4)
-
-                                with c1:
-                                    st.metric(
-                                        "Heart Rate",
-                                        f"{float(row['heart_rate']):.1f} BPM"
-                                    )
-
-                                with c2:
-                                    st.metric(
-                                        "SDNN",
-                                        f"{float(row['sdnn']):.3f} s"
-                                    )
-
-                                with c3:
-                                    st.metric(
-                                        "RMSSD",
-                                        f"{float(row['rmssd']):.3f} s"
-                                    )
-
-                                with c4:
-                                    st.metric(
-                                        "Detected Peaks",
-                                        int(row["num_peaks"])
-                                    )
-
-                                if ppg_model is not None:
-
-                                    ppg_features = [
-                                        "heart_rate",
-                                        "sdnn",
-                                        "rmssd",
-                                        "std_ppg",
-                                        "min_ppg",
-                                        "max_ppg",
-                                        "num_peaks"
-                                    ]
-
-                                    if all(
-                                        x in row.index
-                                        for x in ppg_features
-                                    ):
-
-                                        ppg_input = pd.DataFrame(
-                                            [[
-                                                float(row[x])
-                                                for x in ppg_features
-                                            ]],
-                                            columns=ppg_features
-                                        )
-
-                                        ppg_prediction = int(
-                                            ppg_model.predict(
-                                                ppg_input
-                                            )[0]
-                                        )
-
-                                        if ppg_prediction == 1:
-                                            st.warning(
-                                                "PPG Pattern: UNUSUAL"
-                                            )
-                                        else:
-                                            st.success(
-                                                "PPG Pattern: NORMAL"
-                                            )
-
-                        except Exception as e:
-
-                            st.error(
-                                f"Could not read PPG features: {e}"
-                            )
-
-    # =====================================================
-    # MOBILE / BROWSER MODE
-    # =====================================================
-
-    else:
-
-        st.markdown("### 📱 Mobile / Browser camera")
-
-        if not WEBRTC_AVAILABLE:
-
-            st.error(
-                "Mobile camera support is not installed."
-            )
-
-            st.code(
-                "pip install streamlit-webrtc av"
-            )
-
-        else:
-
-            st.markdown(
-                """
-<div class="info-box">
-
-<b>Before starting:</b>
-
-<br><br>
-
-1. Allow camera permission when your browser asks.
-2. Put ONE fingertip directly over the camera.
-3. Cover the camera and flash area.
-4. Keep your finger completely still.
-5. Keep the camera running for about 30 seconds.
-6. Press STOP when finished.
-7. Then press ANALYZE PPG.
-
-</div>
-""",
-                unsafe_allow_html=True
-            )
-
-            # Reset button
-            if st.button(
-                "🔄 Reset Mobile PPG Capture"
-            ):
-
-                st.session_state.mobile_collector.reset()
-                st.session_state.mobile_analyzed = False
-                st.rerun()
-
-            # WebRTC camera
-            webrtc_ctx = webrtc_streamer(
-                key="cardioppg_mobile_camera",
-                video_frame_callback=mobile_video_callback,
-                media_stream_constraints={
-                    "video": {
-                        "facingMode": "environment"
-                    },
-                    "audio": False
-                },
-                async_processing=True,
-                media_toggle_controls=False
-            )
-
-            timestamps, samples = (
-                st.session_state.mobile_collector.get_data()
-            )
-
-            if len(samples) > 1:
-
-                duration = (
-                    timestamps[-1] - timestamps[0]
-                )
-
-                st.metric(
-                    "PPG capture duration",
-                    f"{duration:.1f} seconds"
-                )
-
-                st.progress(
-                    min(duration / 30.0, 1.0)
-                )
-
-                if duration >= 30:
-
-                    st.success(
-                        "30-second capture target reached. "
-                        "You can stop the camera and analyze the signal."
-                    )
-
-                else:
-
-                    st.info(
-                        f"Keep your fingertip steady for "
-                        f"about {30 - duration:.0f} more seconds."
-                    )
-
-            st.markdown("---")
-
-            if st.button(
-                "❤️ ANALYZE MOBILE PPG",
-                use_container_width=True,
-                type="primary"
-            ):
-
-                with st.spinner(
-                    "Analyzing camera PPG..."
-                ):
-
-                    result, error = analyze_mobile_ppg()
-
-                if error:
-
-                    st.error(error)
-
-                else:
-
-                    st.session_state.mobile_analyzed = True
-
-                    st.markdown("### ❤️ Mobile PPG Results")
-
-                    c1, c2, c3, c4 = st.columns(4)
-
-                    with c1:
-
-                        st.metric(
-                            "Heart Rate",
-                            f"{result['heart_rate']:.1f} BPM"
-                        )
-
-                    with c2:
-
-                        st.metric(
-                            "SDNN",
-                            f"{result['sdnn']:.3f} s"
-                        )
-
-                    with c3:
-
-                        st.metric(
-                            "RMSSD",
-                            f"{result['rmssd']:.3f} s"
-                        )
-
-                    with c4:
-
-                        st.metric(
-                            "Detected Peaks",
-                            result["num_peaks"]
-                        )
-
-                    st.markdown("### Signal information")
-
-                    m1, m2, m3 = st.columns(3)
-
-                    with m1:
-                        st.metric(
-                            "Duration",
-                            f"{result['duration']:.1f} s"
-                        )
-
-                    with m2:
-                        st.metric(
-                            "Sampling Rate",
-                            f"{result['sampling_rate']:.1f} Hz"
-                        )
-
-                    with m3:
-                        st.metric(
-                            "Pulse Range",
-                            f"{result['min_ppg']:.3f} – "
-                            f"{result['max_ppg']:.3f}"
-                        )
-
-                    # -------------------------------------
-                    # FINGERTIP MODEL
-                    # -------------------------------------
-
-                    if fingertip_model is not None:
-
-                        fingertip_features = [
-                            "heart_rate",
-                            "sdnn",
-                            "rmssd",
-                            "std_ppg",
-                            "min_ppg",
-                            "max_ppg",
-                            "num_peaks"
-                        ]
-
-                        fingertip_input = pd.DataFrame(
-                            [[
-                                result[x]
-                                for x in fingertip_features
-                            ]],
-                            columns=fingertip_features
-                        )
-
-                        try:
-
-                            fingertip_prediction = (
-                                fingertip_model.predict(
-                                    fingertip_input
-                                )[0]
-                            )
-
-                            probabilities = (
-                                fingertip_model.predict_proba(
-                                    fingertip_input
-                                )[0]
-                            )
-
-                            classes = list(
-                                fingertip_model.classes_
-                            )
-
-                            if "fingertip" in classes:
-
-                                fingertip_index = classes.index(
-                                    "fingertip"
-                                )
-
-                                fingertip_probability = (
-                                    probabilities[
-                                        fingertip_index
-                                    ] * 100
-                                )
-
-                                st.markdown(
-                                    "### ☝️ Fingertip verification"
-                                )
-
-                                if (
-                                    fingertip_prediction
-                                    == "fingertip"
-                                ):
-
-                                    st.success(
-                                        f"Fingertip detected "
-                                        f"({fingertip_probability:.1f}% confidence)"
-                                    )
-
-                                else:
-
-                                    st.warning(
-                                        "The signal does not strongly "
-                                        "match the trained fingertip pattern."
-                                    )
-
-                        except Exception as e:
-
-                            st.warning(
-                                f"Fingertip verification unavailable: {e}"
-                            )
-
-                    # -------------------------------------
-                    # PPG PATTERN MODEL
-                    # -------------------------------------
-
-                    if ppg_model is not None:
-
-                        ppg_features = [
-                            "heart_rate",
-                            "sdnn",
-                            "rmssd",
-                            "std_ppg",
-                            "min_ppg",
-                            "max_ppg",
-                            "num_peaks"
-                        ]
-
-                        ppg_input = pd.DataFrame(
-                            [[
-                                result[x]
-                                for x in ppg_features
-                            ]],
-                            columns=ppg_features
-                        )
-
-                        try:
-
-                            ppg_prediction = int(
-                                ppg_model.predict(
-                                    ppg_input
-                                )[0]
-                            )
-
-                            if ppg_prediction == 1:
-
-                                st.warning(
-                                    "PPG Pattern: UNUSUAL"
-                                )
-
-                            else:
-
-                                st.success(
-                                    "PPG Pattern: NORMAL"
-                                )
-
-                        except Exception as e:
-
-                            st.warning(
-                                f"PPG pattern analysis unavailable: {e}"
-                            )
-
-                    st.markdown(
-                        """
-<div class="warning-box">
-
-<strong>Important</strong><br><br>
-
-The current PPG model is a PPG-pattern anomaly model.
-It is NOT a clinically validated heart-disease classifier.
-
-The current trained clinical heart-disease ensemble requires
-the 13 clinical variables available in the Medical Report
-workflow.
-
-</div>
-""",
-                        unsafe_allow_html=True
-                    )
-
-
-# =========================================================
-# BACK BUTTON
-# =========================================================
-
-if st.session_state.screening_method is not None:
-
-    st.markdown("---")
-
-    if st.button("⬅ Back to Home"):
-
-        st.session_state.screening_method = None
-        st.session_state.camera_mode = None
-        st.session_state.mobile_analyzed = False
-        st.rerun()
-
-
-# =========================================================
+# ============================================================
 # FOOTER
-# =========================================================
+# ============================================================
 
 st.markdown("---")
-
 st.caption(
-    "CardioPPG • AI-assisted cardiovascular screening prototype"
+    "Heart Disease Risk Prediction • Clinical ensemble + camera PPG analysis"
 )
