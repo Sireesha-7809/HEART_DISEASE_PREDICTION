@@ -8,3 +8,5 @@ scipy
 opencv-python-headless
 pillow
 pytesseract
+streamlit-webrtc
+av
